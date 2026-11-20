@@ -1,0 +1,31 @@
+[gd_scene load_steps=2 format=3]
+
+[ext_resource type="Script" path="res://lan.gd" id="1"]
+
+[node name="Session" type="Node"]
+script = ExtResource("1")
+
+[node name="Menu" type="CenterContainer" parent="."]
+anchor_right = 1.0
+anchor_bottom = 1.0
+
+[node name="Box" type="VBoxContainer" parent="Menu"]
+custom_minimum_size = Vector2(480, 0)
+
+[node name="Title" type="Label" parent="Menu/Box"]
+text = "Двор • Игра для 2–4 по Wi-Fi"
+
+[node name="Address" type="LineEdit" parent="Menu/Box"]
+placeholder_text = "Локальный IP (для входа — IP:порт хозяина)"
+
+[node name="Host" type="Button" parent="Menu/Box"]
+text = "Создать LAN-комнату"
+
+[node name="Join" type="Button" parent="Menu/Box"]
+text = "Войти по адресу"
+
+[node name="Offline" type="Button" parent="Menu/Box"]
+text = "Играть без сети • Этап 1"
+
+[node name="Status" type="Label" parent="Menu/Box"]
+text = "Сеть не используется"

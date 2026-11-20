@@ -1,0 +1,7 @@
+# Godot caches and local build output
+.godot/
+*.translation
+export_presets.cfg.orig
+builds/
+*.apk
+*.idsig
