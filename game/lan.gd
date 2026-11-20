@@ -104,7 +104,10 @@ func open_room(hosting: bool):
 	room = YARD.instantiate()
 	add_child(room)
 	room.lan_controlled = true
+	room.local_owner = 0
 	room.return_requested.connect(_on_return_requested)
+	room.spawn_requested.connect(_on_spawn_requested)
+	room.delete_requested.connect(_on_delete_requested)
 	props = room.props
 	crates = room.crates
 	boards = room.boards
@@ -149,7 +152,8 @@ func open_room(hosting: bool):
 	if pending_welcome != null:
 		var welcome_data = pending_welcome
 		pending_welcome = null
-		apply_welcome(welcome_data[0], welcome_data[1], welcome_data[2], welcome_data[3], welcome_data[4])
+		apply_welcome(welcome_data[0], welcome_data[1], welcome_data[2], welcome_data[3],
+				welcome_data[4], welcome_data[5], welcome_data[6], welcome_data[7], welcome_data[8])
 
 func add_capsule(actor, tint: Color) -> void:
 	var body := MeshInstance3D.new()
@@ -292,7 +296,9 @@ func host_tick() -> void:
 		if slot < 0:
 			welcome_queue.erase(id)
 			continue
-		welcome.rpc_id(id, slot, player_data(), prop_data(), holder_data(), mask)
+		var roster: Dictionary = room.prop_roster()
+		welcome.rpc_id(id, slot, player_data(), prop_data(), holder_data(), mask,
+				roster["ids"], roster["kinds"], roster["owners"], room.prop_rev)
 		welcome_queue.erase(id)
 	for i in MAX_GUESTS:
 		if slot_peer[i] == 0: continue
@@ -314,7 +320,7 @@ func host_tick() -> void:
 	var holders := holder_data()
 	for peer_id in peer_slot:
 		if live_peer(peer_id):
-			snapshot.rpc_id(peer_id, players, boxes, holders, mask)
+			snapshot.rpc_id(peer_id, players, boxes, holders, mask, room.prop_rev)
 
 func client_tick() -> void:
 	if not live_peer(1): return
@@ -377,7 +383,7 @@ func read_transform(data: PackedFloat32Array, i: int) -> Transform3D:
 func all_actors() -> Array:
 	return [room.player] + guests
 
-func apply_state(players: PackedFloat32Array, boxes: PackedFloat32Array, holders: PackedInt32Array, mask: int) -> void:
+func apply_state(players: PackedFloat32Array, boxes: PackedFloat32Array, holders: PackedInt32Array, mask: int, rev: int) -> void:
 	if not room: return
 	for i in 4:
 		var o := i * PLAYER_FLOATS
@@ -385,18 +391,26 @@ func apply_state(players: PackedFloat32Array, boxes: PackedFloat32Array, holders
 		var actor = room.player if i == 0 else guests[i - 1]
 		actor.global_transform = read_transform(players, o)
 		actor.eyes.rotation.x = players[o + 12]
-	for i in mini(props.size(), int(boxes.size() / PROP_FLOATS)):
-		props[i].global_transform = read_transform(boxes, i * PROP_FLOATS)
-	var actors := all_actors()
-	for actor in actors: actor.held = null
-	for i in mini(props.size(), holders.size()):
-		var who := holders[i]
-		if who >= 0 and who < actors.size():
-			actors[who].held = props[i]
+	# A snapshot built before the last spawn/delete carries a stale prop order.
+	# Skip its prop block entirely; the reliable roster sync follows with the
+	# authoritative transforms for the new order.
+	if rev == room.prop_rev:
+		apply_prop_transforms(boxes, holders)
 	var changed := mask != roster_mask
 	roster_mask = mask
 	sync_visibility()
 	if changed: refresh_hint()
+
+func apply_prop_transforms(boxes: PackedFloat32Array, holders: PackedInt32Array) -> void:
+	if not room: return
+	for i in mini(room.props.size(), int(boxes.size() / PROP_FLOATS)):
+		room.props[i].global_transform = read_transform(boxes, i * PROP_FLOATS)
+	var actors := all_actors()
+	for actor in actors: actor.held = null
+	for i in mini(room.props.size(), holders.size()):
+		var who := holders[i]
+		if who >= 0 and who < actors.size():
+			actors[who].held = room.props[i]
 
 ## Clients never simulate: show every connected avatar except their own.
 func sync_visibility() -> void:
@@ -406,9 +420,12 @@ func sync_visibility() -> void:
 		guests[i].visible = active or i == local_slot
 		guests[i].get_meta("mesh").visible = active and i != local_slot
 
-func apply_welcome(slot: int, players: PackedFloat32Array, boxes: PackedFloat32Array, holders: PackedInt32Array, mask: int) -> void:
+func apply_welcome(slot: int, players: PackedFloat32Array, boxes: PackedFloat32Array, holders: PackedInt32Array, mask: int,
+		ids: PackedInt32Array, kinds: PackedStringArray, owners: PackedInt32Array, rev: int) -> void:
 	local_slot = slot
-	apply_state(players, boxes, holders, mask)
+	room.local_owner = slot + 1
+	room.apply_prop_roster(ids, kinds, owners, rev)
+	apply_state(players, boxes, holders, mask, rev)
 	guests[slot].eyes.make_current()
 	sync_visibility()
 	refresh_hint()
@@ -450,13 +467,101 @@ func return_to_room() -> void:
 			guests[i].respawn()
 		inputs[i].move_axis = Vector2.ZERO
 		inputs[i].look_delta = Vector2.ZERO
+	broadcast_props()
 	broadcast_state()
 
 func broadcast_state() -> void:
 	if not multiplayer.is_server(): return
 	for peer_id in peer_slot:
 		if live_peer(peer_id):
-			world_state.rpc_id(peer_id, player_data(), prop_data(), holder_data(), active_mask())
+			world_state.rpc_id(peer_id, player_data(), prop_data(), holder_data(),
+					active_mask(), room.prop_rev)
+
+## Reliable roster + transforms. Sent on every spawn/delete/reset and on join,
+## so a late guest starts from the exact current set (ids, kinds, owners).
+func broadcast_props() -> void:
+	if not multiplayer.is_server() or not room: return
+	var roster: Dictionary = room.prop_roster()
+	var boxes := prop_data()
+	var holders := holder_data()
+	var mask := active_mask()
+	for peer_id in peer_slot:
+		if live_peer(peer_id):
+			props_sync.rpc_id(peer_id, roster["ids"], roster["kinds"], roster["owners"],
+					boxes, holders, mask, room.prop_rev)
+
+# ------------------------------------------------------- spawn/delete cmds ---
+
+func _on_spawn_requested(kind: String) -> void:
+	if not room: return
+	if multiplayer.is_server():
+		host_spawn(0, kind)
+	elif peer:
+		request_spawn.rpc_id(1, kind)
+
+func _on_delete_requested(prop_id: int) -> void:
+	if not room: return
+	if multiplayer.is_server():
+		host_delete(0, prop_id)
+	elif peer:
+		request_delete.rpc_id(1, prop_id)
+
+func host_spawn(slot: int, kind: String) -> void:
+	if not room or not multiplayer.is_server(): return
+	var actor = null
+	if slot == 0:
+		actor = room.player
+	else:
+		if slot < 1 or slot > MAX_GUESTS: return
+		if slot_peer[slot - 1] == 0: return
+		actor = guests[slot - 1]
+	var result: Dictionary = room.spawn_for(kind, slot, actor)
+	if result["ok"]:
+		refresh_hint()
+		broadcast_props()
+	else:
+		_notice_owner(slot, str(result["message"]))
+
+func host_delete(slot: int, prop_id: int) -> void:
+	if not room or not multiplayer.is_server(): return
+	var result: Dictionary = room.delete_for(prop_id, slot)
+	if result["ok"]:
+		broadcast_props()
+	else:
+		_notice_owner(slot, str(result["message"]))
+
+func _notice_owner(slot: int, text: String) -> void:
+	if text == "" or not room: return
+	if slot == 0:
+		room.notify(text)
+	else:
+		notice.rpc_id(slot_peer[slot - 1], text)
+
+@rpc("any_peer", "call_remote", "reliable")
+func request_spawn(kind: String) -> void:
+	if not multiplayer.is_server() or not room: return
+	var sender := multiplayer.get_remote_sender_id()
+	# Only members of this room may ask; the host never trusts a pose from the
+	# packet, it places the prop from its own replica of that guest.
+	if not peer_slot.has(sender): return
+	var slot: int = peer_slot[sender]
+	if slot < 0 or slot >= MAX_GUESTS or slot_peer[slot] != sender: return
+	if kind.length() > 32: return
+	host_spawn(slot + 1, kind)
+
+@rpc("any_peer", "call_remote", "reliable")
+func request_delete(prop_id: int) -> void:
+	if not multiplayer.is_server() or not room: return
+	var sender := multiplayer.get_remote_sender_id()
+	if not peer_slot.has(sender): return
+	var slot: int = peer_slot[sender]
+	if slot < 0 or slot >= MAX_GUESTS or slot_peer[slot] != sender: return
+	host_delete(slot + 1, prop_id)
+
+@rpc("authority", "call_remote", "reliable")
+func notice(text: String) -> void:
+	if room:
+		room.notify(text)
 
 @rpc("any_peer", "call_remote", "reliable")
 func command(axis: Vector2, look: Vector2, buttons: Array) -> void:
@@ -476,19 +581,31 @@ func command(axis: Vector2, look: Vector2, buttons: Array) -> void:
 			actor.request_action(a)
 
 @rpc("authority", "call_remote", "unreliable_ordered")
-func snapshot(players: PackedFloat32Array, boxes: PackedFloat32Array, holders: PackedInt32Array, mask: int) -> void:
-	apply_state(players, boxes, holders, mask)
+func snapshot(players: PackedFloat32Array, boxes: PackedFloat32Array, holders: PackedInt32Array, mask: int, rev: int) -> void:
+	apply_state(players, boxes, holders, mask, rev)
 
 @rpc("authority", "call_remote", "reliable")
-func world_state(players: PackedFloat32Array, boxes: PackedFloat32Array, holders: PackedInt32Array, mask: int) -> void:
-	apply_state(players, boxes, holders, mask)
+func world_state(players: PackedFloat32Array, boxes: PackedFloat32Array, holders: PackedInt32Array, mask: int, rev: int) -> void:
+	apply_state(players, boxes, holders, mask, rev)
 
 @rpc("authority", "call_remote", "reliable")
-func welcome(slot: int, players: PackedFloat32Array, boxes: PackedFloat32Array, holders: PackedInt32Array, mask: int) -> void:
+func props_sync(ids: PackedInt32Array, kinds: PackedStringArray, owners: PackedInt32Array,
+		boxes: PackedFloat32Array, holders: PackedInt32Array, mask: int, rev: int) -> void:
 	if not room:
-		pending_welcome = [slot, players, boxes, holders, mask]
 		return
-	apply_welcome(slot, players, boxes, holders, mask)
+	room.apply_prop_roster(ids, kinds, owners, rev)
+	apply_prop_transforms(boxes, holders)
+	roster_mask = mask
+	sync_visibility()
+	refresh_hint()
+
+@rpc("authority", "call_remote", "reliable")
+func welcome(slot: int, players: PackedFloat32Array, boxes: PackedFloat32Array, holders: PackedInt32Array, mask: int,
+		ids: PackedInt32Array, kinds: PackedStringArray, owners: PackedInt32Array, rev: int) -> void:
+	if not room:
+		pending_welcome = [slot, players, boxes, holders, mask, ids, kinds, owners, rev]
+		return
+	apply_welcome(slot, players, boxes, holders, mask, ids, kinds, owners, rev)
 
 @rpc("authority", "call_remote", "reliable")
 func roster_state(mask: int) -> void:
