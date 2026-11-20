@@ -13,7 +13,19 @@ GODOT = os.environ.get('GODOT', '/opt/data/cache/scratch/hud-engine/Godot_v4.4.1
 
 def constants():
     source = (ROOT / 'stage.gd').read_text() + (ROOT / 'player.gd').read_text()
-    return {k: float(v) for k, v in re.findall(r'const (\w+) := ([0-9.]+)', source)}
+    return {k: float(v) for k, v in re.findall(r'const (\w+) := (-?[0-9.]+)', source)}
+
+
+def errors_in(log):
+    return [line for line in log.splitlines() if 'ERROR' in line]
+
+
+def run_godot(args, timeout=180):
+    with tempfile.TemporaryDirectory() as tmp:
+        return subprocess.run(
+            [GODOT, '--headless', '--path', str(ROOT)] + args,
+            env=dict(os.environ, XDG_DATA_HOME=tmp, GODOT_SILENCE_ROOT_WARNING='1'),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
 
 
 class StageTests(unittest.TestCase):
@@ -46,16 +58,65 @@ class StageTests(unittest.TestCase):
         reach = values['SPEED'] * 2 * values['JUMP_SPEED'] / values['GRAVITY'] + 0.64
         self.assertGreater(gap, reach, 'pit is jumpable')
         self.assertGreaterEqual(values['BOARD_LENGTH'] - gap, 0.6, 'board too short for the pit')
-        with tempfile.TemporaryDirectory() as tmp:
-            result = subprocess.run(
-                [GODOT, '--headless', '--path', str(ROOT), '--script', 'res://tests/pit_probe.gd'],
-                env=dict(os.environ, XDG_DATA_HOME=tmp, GODOT_SILENCE_ROOT_WARNING='1'),
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90)
-            self.assertEqual(result.returncode, 0, result.stdout)
-            for token in ('PASS pit-blocked', 'PASS pit-bridged', 'PASS pit-return',
-                          'PASS pit-dismantle', 'PASS support-grab'):
-                self.assertIn(token, result.stdout)
-            self.assertNotIn('ERROR:', result.stdout)
+        result = run_godot(['--script', 'res://tests/pit_probe.gd'], timeout=90)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for token in ('PASS pit-blocked', 'PASS pit-bridged', 'PASS pit-return',
+                      'PASS pit-dismantle', 'PASS support-grab'):
+            self.assertIn(token, result.stdout)
+        self.assertNotIn('ERROR:', result.stdout)
+
+    def test_map_grew_but_kept_the_pit(self):
+        """The east wing doubles the yard; the pit and ledge do not move."""
+        source = (ROOT / 'stage.gd').read_text()
+        for name in ('EastFloor', 'Mezzanine', 'Ramp', 'ColumnA', 'ColumnB',
+                     'BackyardFloor', 'CoverWall', 'Step%d'):
+            self.assertIn(name, source, name)
+        values = constants()
+        # Inner usable width: 14 m before, 27.4 m now, same 14 m near-side depth.
+        self.assertGreaterEqual(values['YARD_WIDTH'], 26.0)
+        self.assertEqual(values['MEZZ_HEIGHT'], 2.6)
+        self.assertLess(values['BACKYARD_TOP'], -1.0)
+        # A sunken backyard must not read as a fall out of the world.
+        self.assertLess(values['FALL_Y'], values['BACKYARD_TOP'] - 0.5)
+
+    def test_surface_library_budget_and_one_shot(self):
+        """Five shared materials, eight textures, built once from one call site."""
+        library = (ROOT / 'materials.gd').read_text()
+        self.assertIn('const MATERIAL_COUNT := 5', library)
+        self.assertIn('const TEXTURE_COUNT := 8', library)
+        self.assertEqual(len(re.findall(r'materials\["\w+"\] = _make', library)), 5)
+        self.assertIn('static func shared()', library)
+        self.assertIn('uv1_triplanar = true', library)
+        stage = (ROOT / 'stage.gd').read_text()
+        self.assertEqual(stage.count('SURFACES.shared()'), 1)
+        # No material is created per box or per prop: the stage only asks the library.
+        self.assertNotIn('StandardMaterial3D.new()', stage)
+        self.assertNotIn('BoxMesh.new()', stage)
+        for family in ('"wood"', '"metal"', '"concrete"', '"rubber"', '"paint"'):
+            self.assertIn(family, library)
+
+    def test_enlarged_yard_physics(self):
+        """Mezzanine, backyard, spawn ring, shared textures, prop placement."""
+        result = run_godot(['--script', 'res://tests/yard_probe.gd'], timeout=180)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        for token in ('PASS yard-bodies', 'PASS yard-spawns', 'PASS yard-materials',
+                      'PASS yard-shared-textures', 'PASS yard-mezzanine',
+                      'PASS yard-mezz-spawn', 'PASS yard-edge-spawn',
+                      'PASS yard-backyard', 'PASS yard-backyard-exit', 'PASS yard-reset'):
+            self.assertIn(token, result.stdout)
+        self.assertEqual(errors_in(result.stdout), [], result.stdout)
+        measured = re.search(r'gen_ms=([0-9.]+)', result.stdout)
+        self.assertIsNotNone(measured, result.stdout)
+        # One-off cost at scene start; a phone may be several times slower.
+        self.assertLess(float(measured[1]), 250.0)
+
+    def test_scene_boots_without_errors(self):
+        result = run_godot(['--quit-after', '120'], timeout=90)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(errors_in(result.stdout), [], result.stdout)
+        yard = run_godot(['Stage1.tscn', '--quit-after', '120'], timeout=90)
+        self.assertEqual(yard.returncode, 0, yard.stdout)
+        self.assertEqual(errors_in(yard.stdout), [], yard.stdout)
 
 
 if __name__ == '__main__':
