@@ -7,9 +7,9 @@ const YARD = preload("res://Stage1.tscn")
 const MAX_GUESTS := 3
 const MAX_ACTIONS := 8
 const SNAPSHOT_EVERY := 3
-const PLAYER_FLOATS := 13
+const PLAYER_FLOATS := 14
 const PROP_FLOATS := 12
-const ACTIONS := ["grab", "throw", "jump"]
+const ACTIONS := ["grab", "throw", "jump", "tool", "weld", "rope", "pistol"]
 const HOST_COLOR := Color("4b8fd6")
 const GUEST_COLORS := [Color("6fbf73"), Color("d69a42"), Color("b07cc6")]
 
@@ -104,10 +104,12 @@ func open_room(hosting: bool):
 	room = YARD.instantiate()
 	add_child(room)
 	room.lan_controlled = true
+	if hosting: room.links_changed.connect(broadcast_links)
 	room.local_owner = 0
 	room.return_requested.connect(_on_return_requested)
 	room.spawn_requested.connect(_on_spawn_requested)
 	room.delete_requested.connect(_on_delete_requested)
+	room.shot_resolved.connect(_on_shot_resolved)
 	props = room.props
 	crates = room.crates
 	boards = room.boards
@@ -225,6 +227,18 @@ func on_disconnect(id: int):
 	var actor = guests[slot]
 	# Never leave a prop floating: restore gravity and collisions for the body.
 	actor.release()
+	actor.physgun = false
+	actor.build_tool = ""
+	actor.tool_status = -1
+	# Leave builds in the room, but retire this occupant's delete rights.
+	var orphaned := false
+	for prop in props:
+		if int(prop.get_meta("owner")) == slot + 1:
+			prop.set_meta("owner", -1)
+			orphaned = true
+	if orphaned:
+		room.prop_rev += 1
+		broadcast_props()
 	actor.pending.clear()
 	actor.respawn()
 	inputs[slot].move_axis = Vector2.ZERO
@@ -299,6 +313,7 @@ func host_tick() -> void:
 		var roster: Dictionary = room.prop_roster()
 		welcome.rpc_id(id, slot, player_data(), prop_data(), holder_data(), mask,
 				roster["ids"], roster["kinds"], roster["owners"], room.prop_rev)
+		sync_links.rpc_id(id, link_records())
 		welcome_queue.erase(id)
 	for i in MAX_GUESTS:
 		if slot_peer[i] == 0: continue
@@ -341,11 +356,10 @@ func queue_action(action: String) -> void:
 
 func player_data() -> PackedFloat32Array:
 	var out := PackedFloat32Array()
-	pack_transform(room.player.global_transform, out)
-	out.append(room.player.eyes.rotation.x)
-	for actor in guests:
+	for actor in all_actors():
 		pack_transform(actor.global_transform, out)
 		out.append(actor.eyes.rotation.x)
+		out.append(actor.tool_status)
 	return out
 
 func prop_data() -> PackedFloat32Array:
@@ -391,6 +405,8 @@ func apply_state(players: PackedFloat32Array, boxes: PackedFloat32Array, holders
 		var actor = room.player if i == 0 else guests[i - 1]
 		actor.global_transform = read_transform(players, o)
 		actor.eyes.rotation.x = players[o + 12]
+		if local_slot >= 0 and i == local_slot + 1:
+			room.get_node("HUD").controls.set_tool_status(int(players[o + 13]))
 	# A snapshot built before the last spawn/delete carries a stale prop order.
 	# Skip its prop block entirely; the reliable roster sync follows with the
 	# authoritative transforms for the new order.
@@ -492,6 +508,26 @@ func broadcast_props() -> void:
 
 # ------------------------------------------------------- spawn/delete cmds ---
 
+func link_records() -> Array:
+	var records := []
+	for link in room.links:
+		records.append([link.a.get_meta("prop_id"), link.b.get_meta("prop_id"), link.kind, link.length_limit])
+	return records
+
+func broadcast_links():
+	var records := link_records()
+	for id in peer_slot:
+		if live_peer(id) and not welcome_queue.has(id): sync_links.rpc_id(id, records)
+
+@rpc("authority", "call_remote", "reliable")
+func sync_links(records: Array):
+	if not room: return
+	for link in room.links.duplicate(): room.forget_link(link)
+	for record in records:
+		var a = room.find_prop(record[0])
+		var b = room.find_prop(record[1])
+		if a and b: room.install_link(a,b,record[2],record[3],false)
+
 func _on_spawn_requested(kind: String) -> void:
 	if not room: return
 	if multiplayer.is_server():
@@ -530,12 +566,29 @@ func host_delete(slot: int, prop_id: int) -> void:
 	else:
 		_notice_owner(slot, str(result["message"]))
 
-func _notice_owner(slot: int, text: String) -> void:
+## Host-only: a pistol shot that broke a board changes the roster (and any
+## weld/rope already went out through links_changed). The shooter's own peer
+## gets the Russian hit/break text plus the reticle flash.
+func _on_shot_resolved(actor, result: Dictionary) -> void:
+	if not room or not multiplayer.is_server(): return
+	var broke := bool(result.get("broke", false))
+	if broke:
+		broadcast_props()
+		broadcast_state()
+	if actor == room.player or actor == null: return
+	var index: int = guests.find(actor)
+	if index < 0: return
+	var text := str(result.get("message", ""))
+	if text == "": return
+	var flash := "break" if broke else ("hit" if bool(result.get("ok", false)) else "")
+	_notice_owner(index + 1, text, flash)
+
+func _notice_owner(slot: int, text: String, flash := "") -> void:
 	if text == "" or not room: return
 	if slot == 0:
 		room.notify(text)
 	else:
-		notice.rpc_id(slot_peer[slot - 1], text)
+		notice.rpc_id(slot_peer[slot - 1], text, flash)
 
 @rpc("any_peer", "call_remote", "reliable")
 func request_spawn(kind: String) -> void:
@@ -559,9 +612,11 @@ func request_delete(prop_id: int) -> void:
 	host_delete(slot + 1, prop_id)
 
 @rpc("authority", "call_remote", "reliable")
-func notice(text: String) -> void:
+func notice(text: String, flash := ""):
 	if room:
 		room.notify(text)
+		if flash != "" and room.hud_controls:
+			room.hud_controls.flash_hit(flash == "break")
 
 @rpc("any_peer", "call_remote", "reliable")
 func command(axis: Vector2, look: Vector2, buttons: Array) -> void:
