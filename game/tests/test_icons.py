@@ -22,7 +22,7 @@ REQUIRED = [
     'select-first', 'select-second', 'cancel-selection', 'aim-target', 'fire',
     'tool-to-gun', 'gun-to-hand',
     'crate-small', 'crate-big', 'plank', 'barrel', 'tire', 'ladder', 'board',
-    'support',
+    'support', 'map-yard', 'map-garage',
 ]
 
 # One row per sampled tool_status: (grab, throw, jump, tool, reticle).
@@ -114,6 +114,19 @@ class IconTests(unittest.TestCase):
             self.assertEqual(tex['size'], '96x96', tex['id'])
             self.assertEqual(tex['dark'], '0', tex['id'] + ' has dark ink')
             self.assertGreater(int(tex['ink']), 40, tex['id'] + ' is blank')
+
+    def test_map_cards_are_picture_buttons(self):
+        result = probe()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        cards = {row[1].split('=')[1]: fields(row) for row in rows(result.stdout, 'CARD')}
+        self.assertEqual(set(cards), {'MapYard', 'MapGarage'})
+        for name, data in cards.items():
+            self.assertEqual(data['ok'], 'true', name)
+            self.assertTrue(data['has_icon'] == 'true', name)
+            self.assertEqual(data['text'], "''", name)
+            self.assertTrue(data['caption'], name)
+        self.assertEqual(cards['MapYard']['icon'], 'map-yard')
+        self.assertEqual(cards['MapGarage']['icon'], 'map-garage')
 
     def test_panel_buttons_are_pictures(self):
         result = probe()

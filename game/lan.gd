@@ -3,7 +3,13 @@ extends Node
 ## Only the host runs character and prop physics. Guests send input only; the
 ## host validates the sender, rejects non-finite input and replicates poses,
 ## prop transforms and prop ownership. Guest transforms are never trusted.
-const YARD = preload("res://Stage1.tscn")
+const Icons := preload("res://icons.gd")
+## One registry for lobby cards and the room scene. An id not in this table is
+## refused, never substituted.
+const MAP_SCENES := {
+	"yard": preload("res://Stage1.tscn"),
+	"garage": preload("res://Garage.tscn"),
+}
 const MAX_GUESTS := 3
 const MAX_ACTIONS := 8
 const SNAPSHOT_EVERY := 3
@@ -20,6 +26,9 @@ class RemoteInput:
 
 var peer: ENetMultiplayerPeer
 var room
+## Host's map choice. It travels in the welcome message, so a guest never picks
+## (or overrides) the map the room is running.
+var map_id := "yard"
 var props: Array = []
 var crates: Array = []
 var boards: Array = []
@@ -42,6 +51,15 @@ var last_return_ms := 0
 @onready var status: Label = $Menu/Box/Status
 
 func _ready():
+	# Two big picture cards: the host picks the room here, and the choice stays
+	# visible while the lobby is open.
+	for spec in [["MapYard", "map-yard", "Двор", "yard"],
+			["MapGarage", "map-garage", "Гараж", "garage"]]:
+		var card: Button = get_node("Menu/Box/Maps/" + spec[0])
+		Icons.paint_button(card, spec[1], spec[2], 14)
+		card.custom_minimum_size = Vector2(190, 170)
+		card.pressed.connect(select_map.bind(spec[3]))
+	_refresh_map_cards()
 	for ip in IP.get_local_addresses():
 		if private_address(ip):
 			address.text = ip
@@ -54,7 +72,11 @@ func _ready():
 		else: show_error(join_game(parts[0], parts[1].to_int())))
 	$Menu/Box/Offline.pressed.connect(func():
 		leave_game()
-		get_tree().change_scene_to_packed(YARD))
+		var scene = map_scene(map_id)
+		if scene == null:
+			status.text = "Неизвестная карта: " + map_id
+			return
+		get_tree().change_scene_to_packed(scene))
 	multiplayer.peer_connected.connect(on_connect)
 	multiplayer.peer_disconnected.connect(on_disconnect)
 	multiplayer.server_disconnected.connect(connection_lost)
@@ -71,8 +93,40 @@ static func private_address(ip: String) -> bool:
 		if str(n) != part or n < 0 or n > 255: return false
 	return parts[0] == "10" or (parts[0] == "192" and parts[1] == "168") or (parts[0] == "172" and parts[1].to_int() in range(16, 32))
 
+## Registry lookup. An unknown id returns null; callers refuse loudly.
+func map_scene(id: String) -> PackedScene:
+	return MAP_SCENES.get(id, null)
+
+## Host-side choice. Before a room exists this is free; once hosting or joined,
+## only the host's already-published choice applies. Unknown ids are refused
+## with a visible message and never fall back to the yard.
+func select_map(id: String) -> bool:
+	if map_scene(id) == null:
+		status.text = "Неизвестная карта: " + id
+		print("REFUSED unknown map id: ", id)
+		return false
+	if peer != null or room != null:
+		status.text = "Карту выбирает хозяин"
+		return false
+	map_id = id
+	_refresh_map_cards()
+	status.text = "Карта: " + ("Двор" if id == "yard" else "Гараж")
+	return true
+
+func _refresh_map_cards() -> void:
+	if not has_node("Menu/Box/Maps"):
+		return
+	for pair in [["MapYard", "yard"], ["MapGarage", "garage"]]:
+		var card: Button = get_node_or_null("Menu/Box/Maps/" + pair[0])
+		if card != null:
+			card.modulate = Color(1, 1, 1) if pair[1] == map_id else Color(0.66, 0.72, 0.78)
+
 func host_game(ip: String, loopback := false) -> Error:
 	if peer: return ERR_ALREADY_IN_USE
+	if map_scene(map_id) == null:
+		status.text = "Неизвестная карта: " + map_id
+		print("REFUSED host with unknown map id: ", map_id)
+		return ERR_INVALID_PARAMETER
 	if not (loopback and ip == "127.0.0.1"):
 		if not private_address(ip) or ip not in IP.get_local_addresses(): return ERR_INVALID_PARAMETER
 	var transport := ENetMultiplayerPeer.new()
@@ -101,7 +155,13 @@ func join_game(ip: String, port: int, loopback := false) -> Error:
 func open_room(hosting: bool):
 	if room: return
 	$Menu.hide()
-	room = YARD.instantiate()
+	var scene = map_scene(map_id)
+	if scene == null:
+		status.text = "Неизвестная карта: " + map_id
+		print("REFUSED open room with unknown map id: ", map_id)
+		$Menu.show()
+		return
+	room = scene.instantiate()
 	add_child(room)
 	room.lan_controlled = true
 	if hosting: room.links_changed.connect(broadcast_links)
@@ -215,7 +275,9 @@ func on_connect(id: int):
 		for other in peer_slot:
 			if other != id and live_peer(other): roster_state.rpc_id(other, roster_mask)
 	elif id == 1:
-		open_room(false)
+		# The guest does not open a scene yet: the host's welcome carries the map
+		# id, so the correct room is instantiated once, never replaced afterwards.
+		status.text = "Соединение • ожидание карты…"
 
 func on_disconnect(id: int):
 	if not multiplayer.is_server(): return
@@ -254,11 +316,8 @@ func connection_lost():
 	leave_game()
 	status.text = "Связь потеряна. Можно войти снова."
 
-func leave_game():
-	if peer:
-		peer.close()
-		multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
-		peer = null
+## Removes the room scene and every array bound to it, leaving the peers alone.
+func _close_room() -> void:
 	if room:
 		remove_child(room)
 		room.queue_free()
@@ -268,6 +327,39 @@ func leave_game():
 	props.clear()
 	crates.clear()
 	boards.clear()
+
+## A guest takes the host's map id from the welcome. An id this build does not
+## know is a loud refusal: the connection is dropped and the lobby says why, so
+## nobody ends up in a silently substituted yard.
+func adopt_map(id: String) -> bool:
+	if map_scene(id) == null:
+		status.text = "Неизвестная карта: " + id
+		print("REFUSED unknown map id from host: ", id)
+		if peer:
+			peer.close()
+			multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
+			peer = null
+		_close_room()
+		slot_peer = [0, 0, 0]
+		peer_slot.clear()
+		local_slot = -1
+		roster_mask = 1
+		pending_welcome = null
+		welcome_queue.clear()
+		$Menu.show()
+		return false
+	if room != null and id != map_id:
+		_close_room()
+	map_id = id
+	_refresh_map_cards()
+	return true
+
+func leave_game():
+	if peer:
+		peer.close()
+		multiplayer.multiplayer_peer = OfflineMultiplayerPeer.new()
+		peer = null
+	_close_room()
 	slot_peer = [0, 0, 0]
 	peer_slot.clear()
 	last_input_ms = [0, 0, 0]
@@ -311,7 +403,7 @@ func host_tick() -> void:
 			welcome_queue.erase(id)
 			continue
 		var roster: Dictionary = room.prop_roster()
-		welcome.rpc_id(id, slot, player_data(), prop_data(), holder_data(), mask,
+		welcome.rpc_id(id, map_id, slot, player_data(), prop_data(), holder_data(), mask,
 				roster["ids"], roster["kinds"], roster["owners"], room.prop_rev)
 		sync_links.rpc_id(id, link_records())
 		welcome_queue.erase(id)
@@ -655,10 +747,13 @@ func props_sync(ids: PackedInt32Array, kinds: PackedStringArray, owners: PackedI
 	refresh_hint()
 
 @rpc("authority", "call_remote", "reliable")
-func welcome(slot: int, players: PackedFloat32Array, boxes: PackedFloat32Array, holders: PackedInt32Array, mask: int,
+func welcome(map_name: String, slot: int, players: PackedFloat32Array, boxes: PackedFloat32Array, holders: PackedInt32Array, mask: int,
 		ids: PackedInt32Array, kinds: PackedStringArray, owners: PackedInt32Array, rev: int) -> void:
+	if not adopt_map(map_name):
+		return
 	if not room:
 		pending_welcome = [slot, players, boxes, holders, mask, ids, kinds, owners, rev]
+		open_room(false)
 		return
 	apply_welcome(slot, players, boxes, holders, mask, ids, kinds, owners, rev)
 

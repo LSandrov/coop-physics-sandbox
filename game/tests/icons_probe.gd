@@ -192,6 +192,31 @@ func start() -> void:
 			button.name, label.text, int(ceil(label_w)), int(button.size.x), label_fits])
 
 
+	# Lobby map cards: both are picture buttons and both pictures load.
+	var lobby = load("res://Lobby.tscn").instantiate()
+	root.add_child(lobby)
+	await frames(4)
+	for card_name in ["MapYard", "MapGarage"]:
+		var card: Button = lobby.get_node_or_null("Menu/Box/Maps/" + card_name)
+		if card == null:
+			failures += 1
+			print("CARD name=%s ok=false missing" % card_name)
+			continue
+		var card_id := str(card.get_meta("icon_id", ""))
+		var caption := ""
+		for child in card.get_children():
+			if child is Label:
+				caption = child.text
+		var card_ok: bool = card.icon is Texture2D and card.text == "" \
+				and not card_id.is_empty() and caption != "" \
+				and card.custom_minimum_size.y >= 140.0
+		if not card_ok:
+			failures += 1
+		print("CARD name=%s icon=%s has_icon=%s text='%s' caption='%s' ok=%s" % [
+			card_name, card_id, card.icon is Texture2D, card.text, caption, card_ok])
+		if not card_id.is_empty() and not inspect(card_id):
+			failures += 1
+
 	for id in seen.keys():
 		if not on_disk.has(id):
 			failures += 1

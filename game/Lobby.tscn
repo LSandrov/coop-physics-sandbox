@@ -13,7 +13,19 @@ anchor_bottom = 1.0
 custom_minimum_size = Vector2(480, 0)
 
 [node name="Title" type="Label" parent="Menu/Box"]
-text = "Двор • Игра для 2–4 по Wi-Fi"
+text = "Песочница • Игра для 2–4 по Wi-Fi"
+
+[node name="Maps" type="HBoxContainer" parent="Menu/Box"]
+alignment = 1
+theme_override_constants/separation = 12
+
+[node name="MapYard" type="Button" parent="Menu/Box/Maps"]
+custom_minimum_size = Vector2(190, 170)
+size_flags_horizontal = 3
+
+[node name="MapGarage" type="Button" parent="Menu/Box/Maps"]
+custom_minimum_size = Vector2(190, 170)
+size_flags_horizontal = 3
 
 [node name="Address" type="LineEdit" parent="Menu/Box"]
 placeholder_text = "Локальный IP (для входа — IP:порт хозяина)"

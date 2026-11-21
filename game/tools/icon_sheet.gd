@@ -65,7 +65,7 @@ const IDS := [
 	"close", "spawn-panel", "select-first", "select-second", "cancel-selection",
 	"aim-target", "fire", "tool-to-gun", "gun-to-hand", "crate-small",
 	"crate-big", "plank", "barrel", "tire", "ladder",
-	"board", "support",
+	"board", "support", "map-yard", "map-garage",
 ]
 
 func _initialize() -> void:
